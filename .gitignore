@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# 大数据文件（按需取消注释）
+# data/
+# *.pkl
+# *.hdf
+# *.h5
+
+# 模型权重
+*.pth
+*.pt
+
+# 日志和可视化
+runs/
+*.log
+
+# 系统文件
+.DS_Store
