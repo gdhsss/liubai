@@ -1,47 +1,64 @@
 import os
-import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 from scipy.signal import find_peaks
-from pathlib import Path
+from ecg_filter import preprocess_ecg, interpolate_missing_beats
 
 
 class RRIntervalGroupDataset(Dataset):
     """
     RR间期分组数据集，用于LOSO交叉验证。
 
-    将每个被试的ECG信号按标签连续段分割，在每段内提取RR间期，
-    按30个一组顺序切分，不打乱数据顺序，保留被试ID标签。
+    从 all_subjects_data.npy（列：subject_id, ecg, label）读取数据，
+    将每个被试的ECG信号按标签连续段分割，再按滑动窗口（window_seconds + stride_seconds）
+    切窗，在每个窗口内做带通滤波 + R波检测 + 指数插值修复缺失心搏，
+    提取 RR 间期后截取前 group_size 个作为一个样本，并计算该窗口的 SDNN、RMSSD。
     """
-    def __init__(self, data_folder, group_size=30, sampling_rate=130,
-                 normalize=True, min_distance=0.4, prominence=0.5):
+    def __init__(self, npy_path, group_size=60, window_seconds=60, stride_seconds=30,
+                 sampling_rate=130, normalize=True,
+                 min_distance=0.4, prominence=0.5,
+                 rr_min=300.0, rr_max=2000.0):
         """
         Parameters:
         -----------
-        data_folder : str
-            包含HDF文件的文件夹路径
+        npy_path : str
+            all_subjects_data.npy 文件路径，列顺序为 [subject_id, ecg, valence, arousal]
         group_size : int
-            每组RR间期的数量（默认30）
+            每个样本保留的 RR 间期数量（从窗口内截取前 group_size 个），默认 60
+        window_seconds : int
+            每个时间窗口的长度（秒），默认 60
+        stride_seconds : int or float
+            滑动窗口步长（秒），默认 30，即窗口重叠 30 秒以增加样本量
         sampling_rate : int
-            ECG采样率（Hz）
+            ECG 采样率（Hz），默认 130
         normalize : bool
-            是否对RR间期进行Z-score归一化
+            是否对 RR 间期进行 Min-Max 归一化（以 rr_min/rr_max 为范围），默认 True
         min_distance : float
-            峰值检测最小距离（秒）
+            R 波峰值检测最小间距（秒），默认 0.4
         prominence : float
-            峰值突出度
+            R 波峰值突出度阈值，默认 0.5
+        rr_min : float
+            RR 间期生理下限（ms），低于此值视为伪迹，默认 300 ms
+        rr_max : float
+            RR 间期生理上限（ms），高于此值触发缺失心搏插值，默认 2000 ms
         """
         self.group_size = group_size
+        self.window_size = int(window_seconds * sampling_rate)
+        self.stride_samples = int(stride_seconds * sampling_rate)
         self.sampling_rate = sampling_rate
         self.normalize = normalize
         self.min_distance = int(sampling_rate * min_distance)
         self.prominence = prominence
+        self.rr_min = rr_min
+        self.rr_max = rr_max
 
-        # 存放所有样本: (rr_array[group_size,], label_int, subject_id_int)
+        # 存放所有样本: rr_array[group_size,], label, subject_id, sdnn, rmssd
         self.rr_groups = []
         self.labels = []
         self.subject_ids_per_sample = []
+        self.sdnn_values = []
+        self.rmssd_values = []
 
         # 被试ID列表（去重，保持顺序）
         self.subject_ids = []
@@ -49,24 +66,30 @@ class RRIntervalGroupDataset(Dataset):
         # 每个被试对应的样本索引范围
         self._subject_index_map = {}
 
-        file_paths = sorted(Path(data_folder).glob('*.hdf'))
-        if not file_paths:
-            raise ValueError(f"在 {data_folder} 中未找到HDF文件")
+        arr = np.load(npy_path)          # (N, 3): subject_id, ecg, label
+        unique_subs = sorted(np.unique(arr[:, 0]).astype(int))
 
-        for sub_idx, file_path in enumerate(file_paths):
+        for sub_idx, raw_sub_id in enumerate(unique_subs):
+            mask = arr[:, 0] == raw_sub_id
+            sub_arr = arr[mask]           # 该被试所有行
+            ecg_data = sub_arr[:, 1].astype(np.float32)
+            labels   = sub_arr[:, 2].astype(np.int64)
+
             start_idx = len(self.rr_groups)
-            self._process_file(str(file_path), sub_idx)
+            self._process_subject(ecg_data, labels, sub_idx)
             end_idx = len(self.rr_groups)
 
             self.subject_ids.append(sub_idx)
             self._subject_index_map[sub_idx] = list(range(start_idx, end_idx))
 
-            print(f"  被试 {sub_idx} ({file_path.name}): {end_idx - start_idx} 个样本")
+            print(f"  被试 {raw_sub_id} (sub_idx={sub_idx}): {end_idx - start_idx} 个样本")
 
         # 转为numpy数组提升访问效率
         self.rr_groups = np.array(self.rr_groups, dtype=np.float32)
         self.labels = np.array(self.labels, dtype=np.int64)
         self.subject_ids_per_sample = np.array(self.subject_ids_per_sample, dtype=np.int64)
+        self.sdnn_values = np.array(self.sdnn_values, dtype=np.float32)
+        self.rmssd_values = np.array(self.rmssd_values, dtype=np.float32)
 
         print(f"\n数据集总计: {len(self)} 个样本, {len(self.subject_ids)} 个被试")
         # 打印每类标签的数量
@@ -74,70 +97,76 @@ class RRIntervalGroupDataset(Dataset):
         for u, c in zip(unique, counts):
             print(f"  标签 {u}: {c} 个样本")
 
-    def _process_file(self, file_path, sub_idx):
-        """处理单个HDF文件：按标签连续段提取RR间期并分组"""
-        with h5py.File(file_path, 'r') as f:
-            ecg_data = f['data'][:]
-            label_data = f['label'][:]
+    def _process_subject(self, ecg_data, label_1d, sub_idx):
+        """
+        处理单个被试数据：
+        1. 按标签将 ECG 切成连续段
+        2. 每段内按 window_size 切成固定时长窗口
+        3. 每窗口：带通滤波 → R 波检测 → RR 间期 → 指数插值修复 → 取前 group_size 个
+        """
 
-        # 处理多维 label (T, 2) -> 转为 1D 四分类标签
-        # label_data 可能是 1D（已经是分类标签）或 2D（[Valence, Arousal]）
-        if label_data.ndim == 2 and label_data.shape[1] == 2:
-            v = label_data[:, 0]
-            a = label_data[:, 1]
-            # 四分类：0=LL, 1=LH, 2=HL, 3=HH（以 5 为阈值）
-            v_bin = (v > 5).astype(np.int64)
-            a_bin = (a > 5).astype(np.int64)
-            label_1d = v_bin * 2 + a_bin
-        else:
-            label_1d = label_data.astype(np.int64).ravel()
-
-        # 找到标签变化的边界点
         change_points = np.where(np.diff(label_1d) != 0)[0] + 1
-        # 构建段的起止索引: [0, cp1, cp2, ..., N]
         boundaries = np.concatenate(([0], change_points, [len(label_1d)]))
 
         for i in range(len(boundaries) - 1):
             seg_start = boundaries[i]
-            seg_end = boundaries[i + 1]
-
-            # 该段的标签（段内所有时间点标签相同）
+            seg_end   = boundaries[i + 1]
             seg_label = int(label_1d[seg_start])
+            seg_ecg   = ecg_data[seg_start:seg_end]
 
-            # 取出该段的ECG信号
-            seg_ecg = ecg_data[seg_start:seg_end]
+            # 滑动窗口：步长 stride_samples，窗口长 window_size
+            n_windows = max(0, (len(seg_ecg) - self.window_size) // self.stride_samples + 1)
+            for w in range(n_windows):
+                start = w * self.stride_samples
+                win_ecg = seg_ecg[start:start + self.window_size]
 
-            # 检测R波峰值
-            if len(seg_ecg) < self.min_distance:
-                continue
-            peaks, _ = find_peaks(
-                seg_ecg,
-                distance=self.min_distance,
-                prominence=self.prominence
-            )
+                # 带通 + 陷波滤波
+                win_ecg = preprocess_ecg(win_ecg, sampling_rate=self.sampling_rate,
+                                         apply_notch=True)
 
-            if len(peaks) < 2:
-                continue
+                # R 波检测
+                if len(win_ecg) < self.min_distance:
+                    continue
+                peaks, _ = find_peaks(win_ecg,
+                                      distance=self.min_distance,
+                                      prominence=self.prominence)
+                if len(peaks) < 2:
+                    continue
 
-            # 计算RR间期（毫秒）
-            rr_intervals = (np.diff(peaks) / self.sampling_rate) * 1000
+                # 计算 RR 间期（毫秒）
+                rr_raw = (np.diff(peaks) / self.sampling_rate) * 1000
 
-            # 按group_size分组，不足的丢弃
-            n_groups = len(rr_intervals) // self.group_size
-            for g in range(n_groups):
-                start = g * self.group_size
-                end = start + self.group_size
-                rr_group = rr_intervals[start:end].copy()
+                # 指数插值修复缺失/伪迹心搏
+                rr_intervals = interpolate_missing_beats(rr_raw,
+                                                         rr_min=self.rr_min,
+                                                         rr_max=self.rr_max)
 
-                # 可选归一化（组内Z-score）
+                # 窗口内有效 RR 不足 group_size 时丢弃
+                if len(rr_intervals) < self.group_size:
+                    continue
+
+                # 截取前 group_size 个（用于序列输入）
+                rr_group_raw = rr_intervals[:self.group_size].copy()
+
+                # 在归一化前计算 SDNN、RMSSD（单位：ms）
+                sdnn = float(np.std(rr_group_raw))
+                if len(rr_group_raw) > 1:
+                    successive_diffs = np.diff(rr_group_raw)
+                    rmssd = float(np.sqrt(np.mean(successive_diffs ** 2)))
+                else:
+                    rmssd = 0.0
+
+                # 归一化 RR：用生理上下限做 Min-Max
                 if self.normalize:
-                    mean = np.mean(rr_group)
-                    std = np.std(rr_group) + 1e-8
-                    rr_group = (rr_group - mean) / std
+                    rr_group = (rr_group_raw - self.rr_min) / (self.rr_max - self.rr_min + 1e-8)
+                else:
+                    rr_group = rr_group_raw
 
                 self.rr_groups.append(rr_group)
                 self.labels.append(seg_label)
                 self.subject_ids_per_sample.append(sub_idx)
+                self.sdnn_values.append(sdnn)
+                self.rmssd_values.append(rmssd)
 
     def __len__(self):
         return len(self.labels)
@@ -146,7 +175,9 @@ class RRIntervalGroupDataset(Dataset):
         return {
             'rr_intervals': torch.from_numpy(self.rr_groups[idx]).float(),
             'label': int(self.labels[idx]),
-            'subject_id': int(self.subject_ids_per_sample[idx])
+            'subject_id': int(self.subject_ids_per_sample[idx]),
+            'sdnn': float(self.sdnn_values[idx]),
+            'rmssd': float(self.rmssd_values[idx]),
         }
 
     def get_subject_indices(self, subject_id):

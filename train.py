@@ -5,12 +5,16 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 from rr_dataloader import RRIntervalGroupDataset
 import numpy as np
+import os
+from datetime import datetime
 
 
 class CNNLSTM(nn.Module):
-    """CNN+LSTM分类模型"""
-    def __init__(self, hidden_dim=128, lstm_layers=2, num_classes=2, dropout=0.3):
+    """CNN+LSTM分类模型，可选融合 SDNN、RMSSD 等 HRV 标量特征"""
+    def __init__(self, hidden_dim=128, lstm_layers=2, num_classes=2, dropout=0.3, use_hrv=True, hrv_dim=2):
         super(CNNLSTM, self).__init__()
+        self.use_hrv = use_hrv
+        self.hrv_dim = hrv_dim
 
         # CNN层：提取局部特征
         self.conv1 = nn.Conv1d(in_channels=1, out_channels=64, kernel_size=5, padding=2)
@@ -20,7 +24,7 @@ class CNNLSTM(nn.Module):
         self.pool = nn.MaxPool1d(kernel_size=2)
         self.dropout_conv = nn.Dropout(dropout)
 
-        # LSTM层：捕捉时序依赖
+        # LSTM层：捕捉时序依赖（60 -> pool 30 个时间步）
         self.lstm = nn.LSTM(
             input_size=128,
             hidden_size=hidden_dim,
@@ -30,47 +34,50 @@ class CNNLSTM(nn.Module):
             bidirectional=True
         )
 
-        # 全连接层
-        self.fc1 = nn.Linear(hidden_dim * 2, 64)  # *2 因为是双向LSTM
+        # 全连接层：LSTM 输出 + 可选 HRV 特征
+        lstm_out_dim = hidden_dim * 2
+        fc1_in = lstm_out_dim + (hrv_dim if use_hrv else 0)
+        self.fc1 = nn.Linear(fc1_in, 64)
         self.fc2 = nn.Linear(64, num_classes)
         self.dropout = nn.Dropout(dropout)
         self.relu = nn.ReLU()
 
-    def forward(self, x):
-        # x shape: (batch, seq_len)
+        # HRV 标量归一化尺度（ms -> 约 0~2 范围，便于与 LSTM 输出联合）
+        self.hrv_scale = 150.0
 
-        # CNN提取特征
+    def forward(self, x, hrv=None):
+        # x shape: (batch, seq_len)，seq_len=60
+        # hrv shape: (batch, 2) 即 [sdnn, rmssd]，单位 ms
+
+        # CNN 提取特征
         x = x.unsqueeze(1)  # (batch, 1, seq_len)
         x = self.relu(self.bn1(self.conv1(x)))
-        x = self.pool(x)
+        x = self.pool(x)          # 60 -> 30
         x = self.dropout_conv(x)
 
         x = self.relu(self.bn2(self.conv2(x)))
-        x = self.pool(x)
         x = self.dropout_conv(x)
 
-        # 转换维度用于LSTM
         x = x.permute(0, 2, 1)  # (batch, seq_len, channels)
+        lstm_out, _ = self.lstm(x)
+        x = lstm_out[:, -1, :]    # (batch, hidden_dim*2)
 
-        # LSTM处理序列
-        lstm_out, (hidden, cell) = self.lstm(x)
+        if self.use_hrv and hrv is not None:
+            hrv_norm = hrv / self.hrv_scale
+            x = torch.cat([x, hrv_norm], dim=1)
 
-        # 使用最后一个时间步的输出
-        x = lstm_out[:, -1, :]  # (batch, hidden_dim*2)
-
-        # 全连接分类
         x = self.relu(self.fc1(x))
         x = self.dropout(x)
         x = self.fc2(x)
-
         return x
 
 
 def collate_fn(batch):
-    """将dict列表转为 (rr_intervals, labels) 元组"""
+    """将 dict 列表转为 (rr_intervals, hrv, labels) 元组，hrv 为 (batch, 2) [sdnn, rmssd]"""
     rr = torch.stack([item['rr_intervals'] for item in batch])
+    hrv = torch.tensor([[item['sdnn'], item['rmssd']] for item in batch], dtype=torch.float32)
     labels = torch.tensor([item['label'] for item in batch], dtype=torch.long)
-    return rr, labels
+    return rr, hrv, labels
 
 
 def train_epoch(model, dataloader, criterion, optimizer, device, epoch=0):
@@ -80,15 +87,17 @@ def train_epoch(model, dataloader, criterion, optimizer, device, epoch=0):
     correct = 0
     total = 0
     for batch_idx, batch_data in enumerate(dataloader):
-        rr_intervals, labels = batch_data
+        rr_intervals, hrv, labels = batch_data
         rr_intervals = rr_intervals.to(device)
+        hrv = hrv.to(device)
         labels = labels.to(device)
 
         optimizer.zero_grad()
-        outputs = model(rr_intervals)
+        outputs = model(rr_intervals, hrv)
         loss = criterion(outputs, labels)
 
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
         total_loss += loss.item()
@@ -111,12 +120,13 @@ def validate(model, dataloader, criterion, device):
 
     with torch.no_grad():
         for batch_data in dataloader:
-            rr_intervals, labels = batch_data
+            rr_intervals, hrv, labels = batch_data
 
             rr_intervals = rr_intervals.to(device)
+            hrv = hrv.to(device)
             labels = labels.to(device)
 
-            outputs = model(rr_intervals)
+            outputs = model(rr_intervals, hrv)
             loss = criterion(outputs, labels)
 
             total_loss += loss.item()
@@ -132,14 +142,14 @@ def validate(model, dataloader, criterion, device):
 
 def main():
     # ==================== 配置参数 ====================
-    data_folder = 'data_ecg_Our_VA'
+    npy_path = 'all_subjects_data.npy'
     batch_size = 32
     num_epochs = 100
     learning_rate = 0.001
     hidden_dim = 64
-    lstm_layers = 1
-    num_classes = 4
-    dropout = 0.5
+    lstm_layers = 2
+    num_classes = 2
+    dropout = 0.3
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'使用设备: {device}')
@@ -147,15 +157,24 @@ def main():
     # ==================== 加载数据集 ====================
     print('\n加载数据集...')
     dataset = RRIntervalGroupDataset(
-        data_folder=data_folder,
-        group_size=30,
+        npy_path=npy_path,
+        group_size=60,
+        window_seconds=60,
+        stride_seconds=60,
         sampling_rate=130,
-        normalize=False
+        normalize=True,
+        rr_min=300.0,
+        rr_max=2000.0,
     )
 
     all_subject_ids = dataset.get_all_subject_ids()
     print(f'\n共 {len(all_subject_ids)} 个被试，开始LOSO交叉验证...')
     print('=' * 70)
+
+    # ==================== 初始化结果文件 ====================
+    os.makedirs('results', exist_ok=True)
+    result_filename = f'results/LOSO_{datetime.now().strftime("%Y%m%d_%H%M%S")}.txt'
+
 
     # ==================== LOSO交叉验证 ====================
     results = {}
@@ -187,16 +206,18 @@ def main():
             test_subset, batch_size=batch_size, shuffle=False, collate_fn=collate_fn
         )
 
-        # 每折重新初始化模型
+        # 每折重新初始化模型（融合 RR 序列 + SDNN/RMSSD）
         model = CNNLSTM(
             hidden_dim=hidden_dim,
             lstm_layers=lstm_layers,
             num_classes=num_classes,
-            dropout=dropout
+            dropout=dropout,
+            use_hrv=True,
+            hrv_dim=2,
         ).to(device)
 
         criterion = nn.CrossEntropyLoss()
-        optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-3)
+        optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-4)
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode='min', factor=0.5, patience=10
         )
@@ -228,11 +249,23 @@ def main():
                 print(f'  Epoch [{epoch+1}/{num_epochs}] '
                       f'Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.2f}%, '
                       f'Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.2f}%')
-        print(f"arerage Test Acc for subject {test_sub_id}: {np.mean(test_accs):.2f}%")
+
+        avg_test_acc = np.mean(test_accs)
+        print(f"average Test Acc for subject {test_sub_id}: {avg_test_acc:.2f}%")
+
+        # 记录最后一个 epoch 的结果到文件
+        last_line = (f'Fold {fold + 1:>2}/{len(all_subject_ids)} (Subject {test_sub_id:>3}) | '
+                     f'Epoch [{num_epochs}/{num_epochs}] '
+                     f'Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.2f}%, '
+                     f'Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.2f}% | '
+                     f'Avg Test Acc: {avg_test_acc:.2f}%\n')
+        with open(result_filename, 'a', encoding='utf-8') as f:
+            f.write(last_line)
 
     writer.close()
     print('\nTensorBoard 日志已保存到 runs/CNNLSTM_LOSO')
     print('运行 tensorboard --logdir=runs 查看训练曲线')
+    print(f'\n实验结果已保存至 {result_filename}')
 
 if __name__ == '__main__':
     main()
