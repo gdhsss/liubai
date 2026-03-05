@@ -13,6 +13,8 @@ __pycache__/
 # 模型权重
 *.pth
 *.pt
+*.npy
+*.txt
 
 # 日志和可视化
 runs/

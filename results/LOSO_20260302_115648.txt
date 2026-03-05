@@ -1,3 +1,0 @@
-实验时间: 2026-03-02 11:56:48
-参数配置: group_size=60, window_seconds=60, stride_seconds=30, use_hrv=True, batch_size=32, num_epochs=100, lr=0.001, hidden_dim=64, lstm_layers=2, dropout=0.3
-======================================================================
