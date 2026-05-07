@@ -2,6 +2,8 @@ import os
 import glob
 import numpy as np
 import pandas as pd
+from scipy.spatial.distance import mahalanobis
+from scipy.stats import chi2
 
 
 DATA_FOLDER = os.path.join(os.path.dirname(__file__), 'data')
@@ -13,10 +15,14 @@ STATE_TO_GROUP = {
 GROUP_TO_LABEL = {'Video': 0, 'Task': 1}
 
 
-def _find_outlier_states(data_folder: str) -> set[tuple[int, str]]:
+def _find_outlier_states(data_folder: str, alpha: float = 0.05) -> set[tuple[int, str]]:
     """
-    用 IQR 方法在 ΔV / ΔA 空间中检测异常值，返回 {(subject_id, state_label)} 集合。
+    用马氏距离（Mahalanobis Distance）在 ΔV / ΔA 空间中检测异常值，
+    返回 {(subject_id, state_label)} 集合。
     ΔV、ΔA 为该状态的 V/A 减去同一被试 Baseline 的 V/A。
+
+    判定阈值：χ²(df=2, 1-alpha)，默认 alpha=0.05 → 阈值 ≈ 5.991。
+    马氏距离的平方服从 χ²(df=2)，超过该阈值的样本被视为异常。
     """
     pattern = os.path.join(data_folder, 'Subject_*_Processed')
     folders = sorted(glob.glob(pattern))
@@ -46,21 +52,37 @@ def _find_outlier_states(data_folder: str) -> set[tuple[int, str]]:
     others['dv'] = others['valence'] - others['base_v']
     others['da'] = others['arousal'] - others['base_a']
 
+    # χ²(df=2) 阈值：马氏距离平方超过此值即为异常
+    threshold = chi2.ppf(1 - alpha, df=2)
+
     outliers = set()
     for group in ['Video', 'Task']:
         sub = others[others['group'] == group]
-        for col in ['dv', 'da']:
-            q1, q3 = sub[col].quantile(0.25), sub[col].quantile(0.75)
-            iqr = q3 - q1
-            lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-            bad = sub[(sub[col] < lo) | (sub[col] > hi)]
-            for _, r in bad.iterrows():
+        if len(sub) < 3:
+            # 样本太少无法可靠估计协方差矩阵，跳过
+            continue
+        X = sub[['dv', 'da']].values
+        mean = X.mean(axis=0)
+        cov = np.cov(X, rowvar=False)
+
+        # 若协方差矩阵接近奇异，添加微小正则化
+        if np.linalg.det(cov) < 1e-10:
+            cov += np.eye(2) * 1e-6
+
+        cov_inv = np.linalg.inv(cov)
+
+        for idx, (_, r) in enumerate(sub.iterrows()):
+            x = np.array([r['dv'], r['da']])
+            d = mahalanobis(x, mean, cov_inv)
+            if d ** 2 > threshold:
                 outliers.add((int(r['subject_id']), r['state_label']))
 
     if outliers:
-        print(f'[异常值剔除] 共剔除 {len(outliers)} 个状态段:')
+        print(f'[异常值剔除 - 马氏距离] 共剔除 {len(outliers)} 个状态段 (α={alpha}, 阈值={threshold:.3f}):')
         for sid, sl in sorted(outliers):
             print(f'  Subject {sid} - {sl}')
+    else:
+        print(f'[异常值剔除 - 马氏距离] 未检测到异常值 (α={alpha}, 阈值={threshold:.3f})')
     return outliers
 
 

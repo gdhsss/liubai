@@ -18,7 +18,8 @@ class RRIntervalGroupDataset(Dataset):
     def __init__(self, npy_path, group_size=60, window_seconds=60, stride_seconds=30,
                  sampling_rate=130, normalize=True,
                  min_distance=0.4, prominence=0.5,
-                 rr_min=300.0, rr_max=2000.0):
+                 rr_min=300.0, rr_max=2000.0,
+                 zscore_normalize=True):
         """
         Parameters:
         -----------
@@ -42,6 +43,9 @@ class RRIntervalGroupDataset(Dataset):
             RR 间期生理下限（ms），低于此值视为伪迹，默认 300 ms
         rr_max : float
             RR 间期生理上限（ms），高于此值触发缺失心搏插值，默认 2000 ms
+        zscore_normalize : bool
+            是否在 Min-Max 之后再对每个被试的 RR 序列做 z-score 标准化，
+            使用该被试所有样本的均值和标准差，消除跨被试心率基线差异，默认 True
         """
         self.group_size = group_size
         self.window_size = int(window_seconds * sampling_rate)
@@ -52,19 +56,22 @@ class RRIntervalGroupDataset(Dataset):
         self.prominence = prominence
         self.rr_min = rr_min
         self.rr_max = rr_max
+        self.zscore_normalize = zscore_normalize
 
         # 存放所有样本: rr_array[group_size,], label, subject_id, sdnn, rmssd
         self.rr_groups = []
         self.labels = []
         self.subject_ids_per_sample = []
-        self.sdnn_values = []
-        self.rmssd_values = []
+
 
         # 被试ID列表（去重，保持顺序）
         self.subject_ids = []
 
         # 每个被试对应的样本索引范围
         self._subject_index_map = {}
+
+        # 每个被试的 z-score 统计量（均值、标准差），用于推理时复现归一化
+        self.subject_zscore_stats = {}
 
         arr = np.load(npy_path)          # (N, 3): subject_id, ecg, label
         unique_subs = sorted(np.unique(arr[:, 0]).astype(int))
@@ -79,6 +86,15 @@ class RRIntervalGroupDataset(Dataset):
             self._process_subject(ecg_data, labels, sub_idx)
             end_idx = len(self.rr_groups)
 
+            # 对本被试所有样本做 z-score 归一化（在 Min-Max 之后）
+            if self.zscore_normalize and end_idx > start_idx:
+                sub_rr = np.array(self.rr_groups[start_idx:end_idx], dtype=np.float32)
+                mean = sub_rr.mean()
+                std  = sub_rr.std() + 1e-8
+                self.subject_zscore_stats[sub_idx] = (float(mean), float(std))
+                for i in range(start_idx, end_idx):
+                    self.rr_groups[i] = (self.rr_groups[i] - mean) / std
+
             self.subject_ids.append(sub_idx)
             self._subject_index_map[sub_idx] = list(range(start_idx, end_idx))
 
@@ -88,8 +104,7 @@ class RRIntervalGroupDataset(Dataset):
         self.rr_groups = np.array(self.rr_groups, dtype=np.float32)
         self.labels = np.array(self.labels, dtype=np.int64)
         self.subject_ids_per_sample = np.array(self.subject_ids_per_sample, dtype=np.int64)
-        self.sdnn_values = np.array(self.sdnn_values, dtype=np.float32)
-        self.rmssd_values = np.array(self.rmssd_values, dtype=np.float32)
+
 
         print(f"\n数据集总计: {len(self)} 个样本, {len(self.subject_ids)} 个被试")
         # 打印每类标签的数量
@@ -165,8 +180,6 @@ class RRIntervalGroupDataset(Dataset):
                 self.rr_groups.append(rr_group)
                 self.labels.append(seg_label)
                 self.subject_ids_per_sample.append(sub_idx)
-                self.sdnn_values.append(sdnn)
-                self.rmssd_values.append(rmssd)
 
     def __len__(self):
         return len(self.labels)
@@ -176,8 +189,6 @@ class RRIntervalGroupDataset(Dataset):
             'rr_intervals': torch.from_numpy(self.rr_groups[idx]).float(),
             'label': int(self.labels[idx]),
             'subject_id': int(self.subject_ids_per_sample[idx]),
-            'sdnn': float(self.sdnn_values[idx]),
-            'rmssd': float(self.rmssd_values[idx]),
         }
 
     def get_subject_indices(self, subject_id):
