@@ -1,4 +1,5 @@
 import os
+import argparse
 from datetime import datetime
 
 import torch
@@ -20,8 +21,25 @@ from train_utils import (
 from unet import UNetClassifier1D
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description='Train UNet LOSO classifier on ECG/RRI npy data.')
+    parser.add_argument(
+        '--npy-path',
+        default='all_subjects_ppg_rri_data.npy',
+        help=(
+            'Path to the .npy dataset. Defaults to all_subjects_ppg_rri_data.npy; '
+            'use all_subjects_data.npy for the original dataset.'
+        ),
+    )
+    parser.add_argument('--group-size', type=int, default=60, help='Number of RR intervals per sample.')
+    parser.add_argument('--window-seconds', type=float, default=60.0, help='Window length in seconds.')
+    parser.add_argument('--stride-seconds', type=float, default=30.0, help='Sliding stride in seconds.')
+    return parser.parse_args()
+
+
 def main():
-    npy_path = 'all_subjects_data.npy'
+    args = parse_args()
+    npy_path = args.npy_path
     batch_size = 32
     num_epochs = 300
     learning_rate = 0.001
@@ -43,13 +61,18 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'使用设备: {device}')
     print('当前模型: UNetClassifier1D')
+    print(f'数据文件: {npy_path}')
+    print(
+        f'窗口配置: group_size={args.group_size}, '
+        f'window_seconds={args.window_seconds:g}, stride_seconds={args.stride_seconds:g}'
+    )
 
     print('\n加载数据集...')
     dataset = RRIntervalGroupDataset(
         npy_path=npy_path,
-        group_size=60,
-        window_seconds=60,
-        stride_seconds=30,
+        group_size=args.group_size,
+        window_seconds=args.window_seconds,
+        stride_seconds=args.stride_seconds,
         sampling_rate=130,
         normalize=True,
         rr_min=300.0,
@@ -70,6 +93,10 @@ def main():
             f'Time: {timestamp}',
             'Model: UNetClassifier1D',
             f'Device: {device}',
+            f'Dataset: {npy_path}',
+            f'Group Size: {args.group_size}',
+            f'Window Seconds: {args.window_seconds:g}',
+            f'Stride Seconds: {args.stride_seconds:g}',
             f'Batch Size: {batch_size}',
             f'Epochs: {num_epochs}',
             f'Learning Rate: {learning_rate}',
