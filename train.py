@@ -25,7 +25,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description='Train UNet LOSO classifier on ECG/RRI npy data.')
     parser.add_argument(
         '--npy-path',
-        default='all_subjects_ppg_rri_data.npy',
+        default='all_subjects_data.npy',
         help=(
             'Path to the .npy dataset. Defaults to all_subjects_ppg_rri_data.npy; '
             'use all_subjects_data.npy for the original dataset.'
