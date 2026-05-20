@@ -53,7 +53,7 @@ def parse_args():
     )
     parser.add_argument(
         "--output",
-        default="all_subjects_ppg_rri_data.npy",
+        default="llamac_ppg_rri_data.npy",
         help="Output .npy path. Use all_subjects_data.npy to train with train.py unchanged.",
     )
     parser.add_argument(

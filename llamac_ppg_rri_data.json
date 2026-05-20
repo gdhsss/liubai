@@ -1,12 +1,14 @@
 {
   "source_dir": "llamac",
-  "output": "all_subjects_ppg_rri_data.npy",
+  "output": "llamac_ppg_rri_data.npy",
   "format": [
     "subject_id",
     "rri_ms",
     "label",
     "segment_id"
   ],
+  "train_py_compatible": true,
+  "train_command": "python train.py --npy-path llamac_ppg_rri_data.npy",
   "source_signal": "band.csv PPG",
   "label_task": "binary anger vs other",
   "label_map": {
