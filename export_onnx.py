@@ -10,6 +10,9 @@ from models import CNNLSTM
 from rr_dataloader import RRIntervalGroupDataset
 
 
+HRV_PAD = np.zeros(2, dtype=np.float32)
+
+
 class ExportWrapper(nn.Module):
     """Single-input wrapper: [B,62] -> logits [B,2]."""
 
@@ -92,10 +95,7 @@ def verify_onnx(
         for i in range(n):
             item = dataset[i]
             rr = item['rr_intervals'].numpy().astype(np.float32)
-            hrv_norm = np.array(
-                [item['sdnn'] / 150.0, item['rmssd'] / 150.0],
-                dtype=np.float32,
-            )
+            hrv_norm = HRV_PAD
             x62 = np.concatenate([rr, hrv_norm], axis=0).reshape(1, 62)
 
             pt_out = wrapper(torch.from_numpy(x62)).cpu().numpy()

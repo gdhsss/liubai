@@ -1,7 +1,11 @@
 import os
 import argparse
+import json
+import random
 from datetime import datetime
+from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -21,33 +25,85 @@ from train_utils import (
 from unet import UNetClassifier1D
 
 
+def load_dataset_metadata(npy_path):
+    metadata_path = Path(npy_path).with_suffix('.json')
+    if not metadata_path.exists():
+        return {}, metadata_path
+
+    with metadata_path.open('r', encoding='utf-8') as f:
+        return json.load(f), metadata_path
+
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description='Train UNet LOSO classifier on ECG/RRI npy data.')
     parser.add_argument(
         '--npy-path',
         default='all_subjects_data.npy',
         help=(
-            'Path to the .npy dataset. Defaults to all_subjects_ppg_rri_data.npy; '
-            'use all_subjects_data.npy for the original dataset.'
+            'Path to the .npy dataset. Defaults to all_subjects_data.npy.'
         ),
     )
+    parser.add_argument('--num-classes', type=int, default=4, help='Number of output classes.')
     parser.add_argument('--group-size', type=int, default=60, help='Number of RR intervals per sample.')
     parser.add_argument('--window-seconds', type=float, default=60.0, help='Window length in seconds.')
     parser.add_argument('--stride-seconds', type=float, default=30.0, help='Sliding stride in seconds.')
+    parser.add_argument('--batch-size', type=int, default=32, help='Batch size.')
+    parser.add_argument('--epochs', type=int, default=300, help='Maximum training epochs per fold.')
+    parser.add_argument('--lr', type=float, default=0.001, help='Learning rate.')
+    parser.add_argument('--weight-decay', type=float, default=1e-4, help='Adam weight decay.')
+    parser.add_argument('--early-stop-patience', type=int, default=12, help='Early stopping patience.')
+    parser.add_argument(
+        '--early-stop-metric',
+        choices=['loss', 'acc'],
+        default='acc',
+        help='Metric used to keep the best fold checkpoint.',
+    )
+    parser.add_argument('--base-channels', type=int, default=4, help='UNet base channel count.')
+    parser.add_argument('--hidden-dim', type=int, default=8, help='Classifier hidden dimension.')
+    parser.add_argument('--dropout', type=float, default=0.5, help='Classifier dropout.')
+    parser.add_argument('--class-weight-power', type=float, default=0.0, help='Class weight exponent.')
+    parser.add_argument('--class-weight-max', type=float, default=3.0, help='Maximum class weight.')
+    parser.add_argument('--label-smoothing', type=float, default=0.0, help='Cross entropy label smoothing.')
+    parser.add_argument('--seed', type=int, default=20260527, help='Random seed.')
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    set_seed(args.seed)
     npy_path = args.npy_path
-    batch_size = 32
-    num_epochs = 300
-    learning_rate = 0.001
-    early_stop_patience = 30
+    dataset_metadata, metadata_path = load_dataset_metadata(npy_path)
+    batch_size = args.batch_size
+    num_epochs = args.epochs
+    learning_rate = args.lr
+    early_stop_patience = args.early_stop_patience
+    num_classes = args.num_classes
+    default_label_names = {
+        0: '紧绷',
+        1: '低落',
+        2: '平静',
+        3: '积极',
+    }
+    label_names = dataset_metadata.get('label_names') or default_label_names
+    label_names = {int(k): v for k, v in label_names.items()}
+    label_scheme = dataset_metadata.get('label_scheme')
+    label_groups = dataset_metadata.get('label_groups')
+    label_scheme_description = dataset_metadata.get('label_scheme_description')
 
-    base_channels = 32
-    hidden_dim = 64
-    dropout = 0.3
+    base_channels = args.base_channels
+    hidden_dim = args.hidden_dim
+    dropout = args.dropout
+    class_weight_power = args.class_weight_power
+    class_weight_max = args.class_weight_max
+    label_smoothing = args.label_smoothing
 
     use_augment = False
     use_mixup = False
@@ -62,6 +118,11 @@ def main():
     print(f'使用设备: {device}')
     print('当前模型: UNetClassifier1D')
     print(f'数据文件: {npy_path}')
+    if dataset_metadata:
+        print(f'元数据文件: {metadata_path}')
+        if label_scheme:
+            print(f'标签划分方案: {label_scheme}')
+            print(f'方案说明: {label_scheme_description}')
     print(
         f'窗口配置: group_size={args.group_size}, '
         f'window_seconds={args.window_seconds:g}, stride_seconds={args.stride_seconds:g}'
@@ -79,9 +140,23 @@ def main():
         rr_max=2000.0,
         zscore_normalize=True,
     )
+    if len(dataset.labels) == 0:
+        raise RuntimeError('Dataset has no supervised samples.')
+    min_label = int(dataset.labels.min())
+    max_label = int(dataset.labels.max())
+    if min_label < 0 or max_label >= num_classes:
+        raise ValueError(
+            f'Dataset labels must be in [0, {num_classes - 1}], '
+            f'but got range [{min_label}, {max_label}].'
+        )
 
     all_subject_ids = dataset.get_all_subject_ids()
     print(f'\n共 {len(all_subject_ids)} 个被试，开始 LOSO 交叉验证...')
+    print(f'分类数: {num_classes}')
+    if num_classes == 4:
+        print(f'类别名称: {label_names}')
+        if label_groups:
+            print(f'类别分组: {label_groups}')
     print('=' * 70)
 
     os.makedirs('results', exist_ok=True)
@@ -94,6 +169,12 @@ def main():
             'Model: UNetClassifier1D',
             f'Device: {device}',
             f'Dataset: {npy_path}',
+            f'Metadata: {metadata_path if dataset_metadata else None}',
+            f'Num Classes: {num_classes}',
+            f'Label Names: {label_names if num_classes == 4 else None}',
+            f'Label Scheme: {label_scheme}',
+            f'Label Groups: {label_groups}',
+            f'Label Scheme Description: {label_scheme_description}',
             f'Group Size: {args.group_size}',
             f'Window Seconds: {args.window_seconds:g}',
             f'Stride Seconds: {args.stride_seconds:g}',
@@ -103,6 +184,12 @@ def main():
             f'Base Channels: {base_channels}',
             f'Hidden Dim: {hidden_dim}',
             f'Dropout: {dropout}',
+            f'Early Stop Patience: {early_stop_patience}',
+            f'Early Stop Metric: {args.early_stop_metric}',
+            f'Class Weight Power: {class_weight_power}',
+            f'Class Weight Max: {class_weight_max}',
+            f'Label Smoothing: {label_smoothing}',
+            f'Seed: {args.seed}',
             f'TensorBoard: {log_dir}',
         ],
     )
@@ -143,18 +230,39 @@ def main():
 
         model = UNetClassifier1D(
             in_channels=1,
-            num_classes=2,
+            num_classes=num_classes,
             base_channels=base_channels,
             hidden_dim=hidden_dim,
             dropout=dropout,
         ).to(device)
 
-        criterion = nn.CrossEntropyLoss()
-        optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+        train_labels = torch.as_tensor(dataset.labels[train_indices], dtype=torch.long)
+        class_counts = torch.bincount(train_labels, minlength=num_classes).float()
+        present_classes = class_counts > 0
+        class_weights = torch.zeros_like(class_counts)
+        inverse_freq_weights = (
+            class_counts.sum() / (present_classes.sum() * class_counts[present_classes])
+        )
+        class_weights[present_classes] = inverse_freq_weights.pow(class_weight_power)
+        class_weights = torch.clamp(class_weights, max=class_weight_max)
+        class_weights = class_weights.to(device)
+        print(
+            f'  类别计数: {class_counts.int().tolist()}, '
+            f'类别权重: {[round(w, 4) for w in class_weights.cpu().tolist()]}'
+        )
+
+        criterion = nn.CrossEntropyLoss(
+            weight=class_weights,
+            label_smoothing=label_smoothing,
+        )
+        optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=args.weight_decay)
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode='min', factor=0.5, patience=10
         )
-        early_stopping = EarlyStopping(patience=early_stop_patience)
+        early_stopping = EarlyStopping(
+            patience=early_stop_patience,
+            mode='max' if args.early_stop_metric == 'acc' else 'min',
+        )
 
         stopped_epoch = num_epochs
         final_train_acc = None
@@ -177,7 +285,8 @@ def main():
             final_train_acc = train_acc
             final_test_acc = test_acc
 
-            early_stopping.step(test_loss, model)
+            early_stop_score = test_acc if args.early_stop_metric == 'acc' else test_loss
+            early_stopping.step(early_stop_score, model)
 
             writer.add_scalars(
                 f'Fold{fold}/Loss',

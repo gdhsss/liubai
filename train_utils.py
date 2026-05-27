@@ -97,18 +97,26 @@ def validate(model, dataloader, criterion, device):
 
 
 class EarlyStopping:
-    """监控 val_loss，连续 patience 个 epoch 无改善则停止训练并恢复最优权重。"""
+    """监控验证指标，连续 patience 个 epoch 无改善则停止训练并恢复最优权重。"""
 
-    def __init__(self, patience=30, min_delta=1e-4):
+    def __init__(self, patience=30, min_delta=1e-4, mode='min'):
+        if mode not in {'min', 'max'}:
+            raise ValueError("mode must be either 'min' or 'max'")
         self.patience = patience
         self.min_delta = min_delta
-        self.best_loss = float('inf')
+        self.mode = mode
+        self.best_score = float('inf') if mode == 'min' else -float('inf')
         self.best_weights = None
         self.counter = 0
 
-    def step(self, val_loss, model):
-        if val_loss < self.best_loss - self.min_delta:
-            self.best_loss = val_loss
+    def step(self, score, model):
+        if self.mode == 'min':
+            improved = score < self.best_score - self.min_delta
+        else:
+            improved = score > self.best_score + self.min_delta
+
+        if improved:
+            self.best_score = score
             self.best_weights = copy.deepcopy(model.state_dict())
             self.counter = 0
         else:

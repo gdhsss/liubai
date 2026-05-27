@@ -1,207 +1,149 @@
-# 基于 ECG-RR 间期的任务类型二分类实验报告
+# Liubai ECG/RRI Emotion Classification
 
-**项目名称**：留白实验室 — ECG 任务类型识别  
-**实验日期**：2026-03-05  
-**方法**：CNN + BiLSTM（融合 HRV 特征）/ LOSO 交叉验证  
+本项目用于把实验采集得到的 RRI/ECG 数据整理成 `.npy` 数据集，并用 1D UNet 做跨被试 LOSO（Leave-One-Subject-Out）情绪分类训练。当前交接主线是 **RRI 四分类情绪识别**。
 
----
+## 当前状态
 
-## 一、实验背景与目标
+- 主入口：`python train.py`
+- 当前训练数据：`all_subjects_data.npy`（本地生成文件，已被 `.gitignore` 忽略）
+- 当前元数据：`all_subjects_data.json`
+- 标签方案：`accuracy_max_rri_v2`
+- 最新整理报告：`情绪四分类优化报告.md`
+- 部署产物：`rknn/model_cnnlstm_full.onnx`、`rknn/model_cnnlstm_full_int8.rknn`
 
-任务类型识别是评估认知负荷与情绪状态的重要途径。本实验基于 **Polar ECG 传感器**采集的心电信号，提取 **RR 间期序列及 HRV 统计特征（SDNN、RMSSD）**，利用深度学习模型区分被试在不同任务条件下的生理状态。
+`data/`、`rri/`、`llamac/` 是本地原始数据目录，不再提交机器相关的绝对路径软链接。接手人需要把数据放到这些目录，或在运行脚本时通过参数指定路径。
 
-**任务类型定义**：
+## 环境依赖
 
-| 类别编号 | 任务类型 | 包含状态 | 含义 |
-|:--------:|:--------:|:--------:|:----:|
-| 0 | Video | Video_Rest、Video_Breathe | 视频观看条件 |
-| 1 | Task | Task_Rest、Task_Breathe | 认知任务条件 |
+建议使用 Python 3.10+。核心依赖如下：
 
----
-
-## 二、数据集说明
-
-### 2.1 原始数据来源
-
-- **采集设备**：Polar H10 ECG 传感器
-- **采样率**：130 Hz
-- **被试数量**：26 人（Subject 0–25）
-- **实验状态**：Baseline、Video\_Rest、Task\_Rest、Video\_Breathe、Task\_Breathe、Transition
-
-### 2.2 有效数据范围
-
-分析中仅保留情绪诱导段（去除 Baseline 和 Transition），每位被试均有对应的主观情绪评分（valence、arousal）。
-
-### 2.3 ECG 基线归一化
-
-以每位被试的 **Baseline 段** ECG 数据计算均值和标准差，对全段 ECG 信号进行 Z-score 归一化，消除个体间传感器偏置差异。
-
----
-
-## 三、方法
-
-### 3.1 数据预处理流程（`data.py` + `ecg_filter.py`）
-
-```
-原始 CSV → ECG Baseline Z-score 归一化 → 去除 Baseline/Transition 段
-→ 保存为 all_subjects_data.npy（N × 4: subject_id, ecg, valence, arousal）
+```bash
+pip install numpy pandas scipy matplotlib torch tensorboard
 ```
 
-### 3.2 特征提取流程（`rr_dataloader.py`）
+可选依赖：
 
-```
-读取 .npy → 按被试分组 → 按标签变化切段
-→ 60 秒无重叠窗口（7800 采样点/窗口）
-→ 带通滤波（0.5–40 Hz）+ 50 Hz 陷波滤波
-→ find_peaks R 波检测（min_distance=0.4 s，prominence=0.5）
-→ 计算 RR 间期（ms）
-→ 指数插值修复缺失心搏（RR < 300 ms 丢弃，RR > 2000 ms 插值）
-→ 截取前 60 个 RR 间期作为序列输入
-→ 计算 SDNN、RMSSD（单位 ms，归一化前）
-→ Min-Max 归一化（以生理上下限 [300, 2000] ms 为范围）
+```bash
+pip install onnx onnxruntime
 ```
 
-**样本格式**：`rr_intervals (60,)` + `sdnn`、`rmssd` (HRV 标量) + 整数标签（0/1）+ subject\_id
+RKNN 转换需要另外安装 `rknn-toolkit2`，通常建议单独建环境。
 
-### 3.3 模型结构（`train.py` — `CNNLSTM`）
+## 目录说明
 
-```
-RR 序列输入: (batch, 60)          HRV 输入: (batch, 2) [sdnn, rmssd]
-  ↓ unsqueeze
-(batch, 1, 60)
-  ↓ Conv1d(1→64, k=5, pad=2) + BN + ReLU
-(batch, 64, 60)
-  ↓ MaxPool1d(2)
-(batch, 64, 30)
-  ↓ Dropout(0.3)
-  ↓ Conv1d(64→128, k=5, pad=2) + BN + ReLU
-(batch, 128, 30)
-  ↓ Dropout(0.3)
-  ↓ permute → (batch, 30, 128)
-  ↓ BiLSTM(128→64×2, layers=2, dropout=0.3)
-(batch, 30, 128)
-  ↓ 取最后时间步 lstm_out[:, -1, :]
-(batch, 128)
-  ↓ concat(HRV / 150.0)
-(batch, 130)
-  ↓ Linear(130→64) + ReLU + Dropout(0.3)
-  ↓ Linear(64→2)
-输出: (batch, 2)  logits
+```text
+.
+├── convert_rri_to_npy.py          # RRI CSV -> all_subjects_data.npy/json
+├── rr_dataloader.py               # RRI/ECG 数据切窗、归一化、PyTorch Dataset
+├── train.py                       # 当前主训练脚本：UNet LOSO 四分类
+├── train_utils.py                 # 训练、验证、早停、结果汇总工具
+├── unet.py                        # 1D UNet 分类模型
+├── models.py                      # CNNLSTM 模型，用于旧全量训练/部署链路
+├── train_full.py                  # CNNLSTM 全量训练 checkpoint
+├── export_onnx.py                 # CNNLSTM checkpoint -> ONNX
+├── build_rknn.py                  # ONNX -> RKNN
+├── prepare_calib.py               # RKNN INT8 校准样本生成
+├── convert_llamac_ppg_to_npy.py   # LLaMAC/KITECH PPG 数据转换实验脚本
+├── data.py                        # 早期 Polar ECG 二分类数据转换脚本
+├── plot_va.py                     # Valence/Arousal 分布可视化
+├── datareadme.md                  # 原始生理/行为数据格式说明
+└── results/                       # 保留的关键实验说明，运行生成的 txt 不提交
 ```
 
-### 3.4 训练策略
+## 数据格式
 
-| 配置项 | 参数值 |
-|--------|--------|
-| 优化器 | Adam |
-| 初始学习率 | 0.001 |
-| L2 正则化（weight decay） | 1e-4 |
-| Dropout | 0.3 |
-| 批大小 | 32 |
-| 训练轮数 | 100 epochs |
-| 学习率调度 | ReduceLROnPlateau（factor=0.5，patience=10） |
-| 梯度裁剪 | max\_norm=1.0 |
-| 损失函数 | CrossEntropyLoss |
+当前 `train.py` 默认读取 `all_subjects_data.npy`，数组列含义为：
 
-### 3.5 评估方案
-
-采用 **LOSO 交叉验证**（Leave-One-Subject-Out）：每轮以 1 名被试作为测试集，其余 25 名被试作为训练集，共 26 折，每折独立初始化模型。随机基线（二分类）为 **50.00%**。
-
----
-
-## 四、实验结果
-
-> 实验配置：`results/LOSO_20260305_115331.txt`  
-> 任务：Video(0) vs Task(1) 二分类，随机基线 50.00%
-
-### 4.1 各折最终 Epoch 结果
-
-| Fold | 测试被试 | Train Loss | Train Acc | Test Loss | Test Acc（第100轮） | Avg Test Acc（全程） |
-|:----:|:--------:|:----------:|:---------:|:---------:|:-------------------:|:--------------------:|
-| 1 | Sub 0 | 0.4580 | 76.07% | 0.6269 | 64.29% | 67.43% |
-| 2 | Sub 1 | 0.5093 | 75.90% | 0.5626 | 75.00% | 70.25% |
-| 3 | Sub 2 | 0.4804 | 76.99% | 0.9479 | 64.29% | 60.14% |
-| 4 | Sub 3 | 0.4983 | 81.04% | 0.5332 | 69.23% | 67.69% |
-| 5 | Sub 4 | 0.4869 | 75.23% | 0.9968 | 61.54% | 59.92% |
-| 6 | Sub 5 | 0.4725 | 75.23% | 0.6635 | 61.54% | 65.92% |
-| 7 | Sub 6 | 0.5465 | 72.78% | 0.9366 | 69.23% | 62.00% |
-| 8 | Sub 7 | 0.4033 | 79.75% | 0.6661 | 64.29% | 65.79% |
-| 9 | Sub 8 | 0.5107 | 76.15% | 0.6380 | 69.23% | 62.92% |
-| 10 | Sub 9 | 0.4467 | 76.38% | 0.3018 | **85.71%** | **76.71%** |
-| 11 | Sub 10 | 0.5016 | 77.61% | 0.6220 | 64.29% | 60.86% |
-| 12 | Sub 11 | 0.4369 | 80.37% | 0.5120 | 71.43% | 65.71% |
-| 13 | Sub 12 | 0.4037 | 81.90% | 0.4570 | 78.57% | 66.86% |
-| 14 | Sub 13 | 0.5264 | 74.62% | 0.8076 | 53.85% | 54.92% |
-| 15 | Sub 14 | 0.4727 | 76.69% | 0.5617 | 78.57% | 72.07% |
-| 16 | Sub 15 | 0.4830 | 76.76% | 0.7197 | 61.54% | 57.31% |
-| 17 | Sub 16 | 0.4673 | 79.03% | 0.4335 | 81.82% | 71.82% |
-| 18 | Sub 17 | 0.4756 | 77.37% | 1.4894 | **46.15%** | **50.85%** |
-| 19 | Sub 18 | 0.3966 | 82.37% | 0.3857 | 81.82% | 76.82% |
-| 20 | Sub 19 | 0.4525 | 77.37% | 0.8814 | 61.54% | 63.31% |
-| 21 | Sub 20 | 0.5402 | 77.98% | 0.5302 | 69.23% | 68.00% |
-| 22 | Sub 21 | 0.4564 | 76.15% | 0.5272 | 76.92% | 78.77% |
-| 23 | Sub 22 | 0.4921 | 76.38% | 0.8528 | 64.29% | 68.07% |
-| 24 | Sub 23 | 0.4293 | 82.52% | 0.7594 | 57.14% | 56.71% |
-| 25 | Sub 24 | 0.5341 | 79.82% | 1.3518 | 53.85% | 54.54% |
-| 26 | Sub 25 | 0.4453 | 77.61% | 0.9207 | 50.00% | 55.86% |
-
-### 4.2 汇总统计
-
-| 指标 | 数值 |
-|------|------|
-| LOSO 均值 Train Acc（第100轮） | 77.61% |
-| LOSO 均值 Test Acc（第100轮） | **66.74%** |
-| LOSO 均值 Test Acc（全程平均） | **64.66%** |
-| Test Acc 标准差（第100轮） | 9.96% |
-| Test Acc 方差（第100轮） | 99.23 |
-| 最佳 Fold | Fold 10（Sub 9）：85.71% |
-| 最差 Fold | Fold 18（Sub 17）：46.15% |
-| 随机基线（二分类） | 50.00% |
-
----
-
-## 五、结果分析与讨论
-
-### 5.1 总体性能
-
-- LOSO 均值测试准确率（66.74%）显著高于随机基线（50.00%），说明模型对任务类型具备有效的跨被试识别能力。
-- 训练准确率（约 77.6%）与测试准确率（约 66.7%）之间存在约 **11 个百分点**的差距，过拟合程度相比四分类版本明显改善。
-- 融合 SDNN/RMSSD 等 HRV 标量特征后，模型获得了时域统计信息的补充，有助于区分任务条件下的自主神经系统差异。
-
-### 5.2 个体差异显著
-
-标准差为 **9.96%**，各被试结果从 46.15%（Sub 17）到 85.71%（Sub 9）不等。Sub 9、Sub 16、Sub 18 等被试表现突出（>80%），可能与其任务诱发的心率变异模式更具区分度有关；Sub 17 低于随机基线，提示该被试的生理信号可能存在噪声或任务效应不明显的情况。
-
-### 5.3 潜在问题
-
-1. **跨被试泛化瓶颈**：部分被试（Sub 13、Sub 17、Sub 24、Sub 25）测试准确率仍接近或低于随机水平，个体差异是主要挑战。
-2. **窗口无重叠导致样本较少**：当前 stride=60s，每段数据可生成的样本数有限，扩大数据量有助于提升训练稳定性。
-3. **HRV 特征归一化固定**：SDNN/RMSSD 以固定系数（150 ms）归一化，未考虑被试间绝对心率差异，可改用被试内 Baseline 归一化。
-
----
-
-## 六、代码结构
-
-```
-liubai/
-├── data.py              # 原始 CSV 读取与 ECG 归一化，输出 all_subjects_data.npy
-├── ecg_filter.py        # 带通滤波、陷波滤波、RR 间期缺失心搏插值
-├── rr_dataloader.py     # RR 间期提取与 PyTorch Dataset 封装
-├── train.py             # CNN+BiLSTM 模型定义、LOSO 训练与评估
-├── results/             # 各次实验结果 txt 文件（按时间戳命名）
-└── runs/                # TensorBoard 日志
+```text
+subject_id, rri_ms, label, segment_id
 ```
 
----
+对应的 `all_subjects_data.json` 会记录来源目录、标签模式、标签映射、类别计数和每个源 CSV 的统计信息。训练脚本会自动读取同名 `.json` 元数据。
 
-## 七、后续优化方向
+当前四分类标签来自 `convert_rri_to_npy.py`：
 
-- [x] 扩充输入特征：加入 SDNN、RMSSD HRV 统计特征
-- [x] 增大 `group_size` 至 60 个 RR 间期以获取更长时域信息
-- [ ] 减小 `stride_seconds`（如 30s）引入滑动窗口重叠，增加训练样本量
-- [ ] HRV 特征用被试 Baseline 归一化替代固定系数（150 ms）
-- [ ] 加入 pNN50、LF/HF 等频域 HRV 特征
-- [ ] 尝试被试内微调（个性化模型）以提升个体适应性
-- [ ] 探索数据增强策略（如 RR 序列时移、幅值扰动）
-- [ ] 引入注意力机制（Self-Attention / Transformer）替代 BiLSTM
-- [ ] 对低于随机基线的被试（Sub 17 等）进行专项数据质量分析
+```text
+0: 常见情绪（愉悦/放松/平静/低落/悲伤/恐惧/紧张）
+1: 愤怒
+2: 疲惫
+3: 兴奋
+```
+
+注意：这是以整体 test accuracy 为目标的强不均衡方案。若交接后的研究目标更强调语义解释和类别均衡，可改用 `data_driven_rri_v1` 或 `va`，详见 `情绪四分类优化报告.md`。
+
+## 常用流程
+
+### 1. 从 RRI CSV 重新生成数据
+
+```bash
+python convert_rri_to_npy.py \
+  --rri-dir rri \
+  --label-mode emotion_4class \
+  --label-scheme accuracy_max_rri_v2 \
+  --output all_subjects_data.npy
+```
+
+脚本会同时生成 `all_subjects_data.json`。
+
+### 2. 训练 UNet LOSO 四分类
+
+```bash
+python train.py
+```
+
+常用可调参数：
+
+```bash
+python train.py \
+  --num-classes 4 \
+  --group-size 60 \
+  --window-seconds 60 \
+  --stride-seconds 30 \
+  --epochs 300 \
+  --base-channels 4 \
+  --hidden-dim 8 \
+  --dropout 0.5
+```
+
+输出：
+
+- `results/LOSO_unet_*.txt`
+- `runs/LOSO_unet_*`
+
+这些都是运行产物，默认不提交。
+
+### 3. 查看 TensorBoard
+
+```bash
+tensorboard --logdir=runs
+```
+
+### 4. CNNLSTM 全量训练与 RKNN 导出
+
+这条链路用于已有部署产物维护，不是当前四分类主线：
+
+```bash
+python train_full.py
+python export_onnx.py --checkpoint checkpoints/CNNLSTM_FULL_latest.pt --onnx-output rknn/model_cnnlstm_full.onnx
+python prepare_calib.py --checkpoint checkpoints/CNNLSTM_FULL_latest.pt
+python build_rknn.py --onnx rknn/model_cnnlstm_full.onnx --dataset rknn/calib.txt --output rknn/model_cnnlstm_full_int8.rknn
+```
+
+当前 Dataset 不再输出 `sdnn/rmssd` 字段，ONNX/RKNN 辅助脚本会在 62 维部署输入末尾补 2 个 0 作为兼容占位。
+
+## 交接注意事项
+
+- 不要提交 `runs/`、`checkpoints/`、`__pycache__/`、`results/*.txt`、`rknn/calib/` 等运行产物。
+- `all_subjects_data.npy` 和 `llamac_ppg_rri_data.npy` 体积较大且可由脚本再生成，默认不提交。
+- `all_subjects_data.json` 是当前数据集配置的关键说明，建议随代码保留。
+- `data/`、`rri/`、`llamac/` 为本地数据入口。接手人若目录名不同，请使用脚本参数指定。
+- `train_ctm.py` 已移除：它依赖仓库外的 Continuous Thought Machine 项目，并且与当前 Dataset 输出接口不一致。
+
+## 快速检查
+
+```bash
+python -m compileall -q train.py train_utils.py rr_dataloader.py unet.py convert_rri_to_npy.py
+python train.py --epochs 1
+```
+
+第二条会真正跑一轮 LOSO 训练，耗时取决于机器和数据规模。交接前若只检查语法，可执行第一条。

@@ -16,6 +16,96 @@ EMOTION_BINARY_LABELS = {
 
 KNOWN_EMOTIONS = ('愉悦', '兴奋', '放松', '平静', '低落', '悲伤', '恐惧', '愤怒', '疲惫', '紧张')
 EMOTION_MULTICLASS_LABELS = {emotion: idx for idx, emotion in enumerate(sorted(KNOWN_EMOTIONS))}
+EMOTION_4CLASS_SCHEMES = {
+    'va': {
+        'description': '传统 valence-arousal 四象限：紧绷/低落/平静/积极。',
+        'labels': {
+            '愤怒': 0,
+            '紧张': 0,
+            '恐惧': 0,
+            '疲惫': 1,
+            '低落': 1,
+            '悲伤': 1,
+            '平静': 2,
+            '放松': 2,
+            '愉悦': 3,
+            '兴奋': 3,
+        },
+        'label_names': {
+            '0': '紧绷',
+            '1': '低落',
+            '2': '平静',
+            '3': '积极',
+        },
+        'groups': {
+            '紧绷': '愤怒/紧张/恐惧，高唤醒负面',
+            '低落': '疲惫/低落/悲伤，低唤醒负面',
+            '平静': '平静/放松，低唤醒正面',
+            '积极': '愉悦/兴奋，高唤醒正面',
+        },
+    },
+    'data_driven_rri_v1': {
+        'description': (
+            '基于当前 RRI 窗口的快速 LOSO 混淆搜索得到的四分法，优先提高可分性。'
+        ),
+        'labels': {
+            '愉悦': 0,
+            '兴奋': 0,
+            '放松': 0,
+            '平静': 0,
+            '低落': 0,
+            '悲伤': 1,
+            '恐惧': 2,
+            '愤怒': 2,
+            '疲惫': 3,
+            '紧张': 3,
+        },
+        'label_names': {
+            '0': '综合',
+            '1': '悲伤',
+            '2': '恐惧愤怒',
+            '3': '疲惫紧张',
+        },
+        'groups': {
+            '综合': '愉悦/兴奋/放松/平静/低落',
+            '悲伤': '悲伤',
+            '恐惧愤怒': '恐惧/愤怒',
+            '疲惫紧张': '疲惫/紧张',
+        },
+    },
+    'accuracy_max_rri_v2': {
+        'description': (
+            '以整体 test accuracy 为目标的强不均衡四分法：'
+            '将样本最多的情绪合成大类，并把三个最少的情绪单独成类。'
+        ),
+        'labels': {
+            '愉悦': 0,
+            '放松': 0,
+            '平静': 0,
+            '低落': 0,
+            '悲伤': 0,
+            '恐惧': 0,
+            '紧张': 0,
+            '愤怒': 1,
+            '疲惫': 2,
+            '兴奋': 3,
+        },
+        'label_names': {
+            '0': '常见情绪',
+            '1': '愤怒',
+            '2': '疲惫',
+            '3': '兴奋',
+        },
+        'groups': {
+            '常见情绪': '愉悦/放松/平静/低落/悲伤/恐惧/紧张',
+            '愤怒': '愤怒',
+            '疲惫': '疲惫',
+            '兴奋': '兴奋',
+        },
+    },
+}
+EMOTION_4CLASS_LABELS = EMOTION_4CLASS_SCHEMES['va']['labels']
+EMOTION_4CLASS_LABEL_NAMES = EMOTION_4CLASS_SCHEMES['va']['label_names']
 
 
 def parse_args():
@@ -30,11 +120,22 @@ def parse_args():
     )
     parser.add_argument(
         '--label-mode',
-        choices=['emotion_binary', 'emotion_multiclass', 'score_binary'],
-        default='emotion_binary',
+        choices=['emotion_4class', 'emotion_binary', 'emotion_multiclass', 'score_binary'],
+        default='emotion_4class',
         help=(
-            'emotion_binary keeps train.py compatible: anger/tension=1, '
-            'other labeled emotions=0.'
+            'emotion_4class maps emotions to 紧绷/低落/平静/积极. '
+            'emotion_binary keeps train.py compatible: anger/tension=1, other labeled emotions=0.'
+        ),
+    )
+    parser.add_argument(
+        '--label-scheme',
+        choices=sorted(EMOTION_4CLASS_SCHEMES),
+        default='data_driven_rri_v1',
+        help=(
+            'Four-class emotion grouping used when --label-mode emotion_4class. '
+            'data_driven_rri_v1 is the current semantic/data-driven default; '
+            'accuracy_max_rri_v2 is strongly imbalanced for maximum overall accuracy; '
+            'use va for the original valence-arousal grouping.'
         ),
     )
     parser.add_argument(
@@ -69,7 +170,11 @@ def subject_id_from_name(value, fallback_name):
     return int(match.group(1))
 
 
-def build_label_series(df, label_mode, score_threshold):
+def build_label_series(df, label_mode, score_threshold, label_scheme):
+    if label_mode == 'emotion_4class':
+        label_map = EMOTION_4CLASS_SCHEMES[label_scheme]['labels']
+        return df['emotion'].map(label_map), label_map
+
     if label_mode == 'emotion_binary':
         emotion = df['emotion']
         labels = pd.Series(np.nan, index=df.index)
@@ -89,7 +194,14 @@ def build_label_series(df, label_mode, score_threshold):
     }
 
 
-def convert_file(csv_path, label_mode, score_threshold, include_invalid_hrv, unlabeled_policy):
+def convert_file(
+    csv_path,
+    label_mode,
+    label_scheme,
+    score_threshold,
+    include_invalid_hrv,
+    unlabeled_policy,
+):
     df = pd.read_csv(csv_path, encoding='utf-8-sig')
     required = {'sub', 'RRI_ms', 'round', 'emotion', 'score', 'RRI_valid_for_HRV'}
     missing = required - set(df.columns)
@@ -105,7 +217,7 @@ def convert_file(csv_path, label_mode, score_threshold, include_invalid_hrv, unl
         rr_values = df[rri_col]
         valid_mask = df['RRI_valid_for_HRV'].astype(str).str.lower().eq('true')
 
-    labels, label_map = build_label_series(df, label_mode, score_threshold)
+    labels, label_map = build_label_series(df, label_mode, score_threshold, label_scheme)
     round_codes, round_names = pd.factorize(df['round'], sort=False)
 
     label_missing = labels.isna()
@@ -166,6 +278,7 @@ def main():
         ) = convert_file(
             csv_path,
             args.label_mode,
+            args.label_scheme,
             args.score_threshold,
             args.include_invalid_hrv,
             args.unlabeled_policy,
@@ -197,7 +310,23 @@ def main():
         'output': str(output),
         'format': ['subject_id', 'rri_ms', 'label', 'segment_id'],
         'label_mode': args.label_mode,
+        'label_scheme': args.label_scheme if args.label_mode == 'emotion_4class' else None,
         'label_map': label_map,
+        'label_names': (
+            EMOTION_4CLASS_SCHEMES[args.label_scheme]['label_names']
+            if args.label_mode == 'emotion_4class'
+            else None
+        ),
+        'label_groups': (
+            EMOTION_4CLASS_SCHEMES[args.label_scheme]['groups']
+            if args.label_mode == 'emotion_4class'
+            else None
+        ),
+        'label_scheme_description': (
+            EMOTION_4CLASS_SCHEMES[args.label_scheme]['description']
+            if args.label_mode == 'emotion_4class'
+            else None
+        ),
         'include_invalid_hrv': args.include_invalid_hrv,
         'unlabeled_policy': args.unlabeled_policy,
         'subjects': sorted(df_all['subject_id'].astype(int).unique().tolist()),

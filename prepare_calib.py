@@ -9,6 +9,9 @@ import torch
 from rr_dataloader import RRIntervalGroupDataset
 
 
+HRV_PAD = np.zeros(2, dtype=np.float32)
+
+
 def load_checkpoint(path: str) -> Dict[str, Any]:
     if not os.path.exists(path):
         raise FileNotFoundError(f'Checkpoint not found: {path}')
@@ -68,10 +71,7 @@ def main():
     for i, idx in enumerate(indices):
         item = dataset[idx]
         rr = item['rr_intervals'].numpy().astype(np.float32)
-        hrv_norm = np.array(
-            [item['sdnn'] / 150.0, item['rmssd'] / 150.0],
-            dtype=np.float32,
-        )
+        hrv_norm = HRV_PAD
         x62 = np.concatenate([rr, hrv_norm], axis=0).reshape(1, 62).astype(np.float32)
 
         sample_path = os.path.join(args.calib_dir, f'sample_{i:04d}.npy')

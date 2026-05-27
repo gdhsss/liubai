@@ -4,13 +4,18 @@ __pycache__/
 *.pyo
 *.pyd
 
+# 本地原始数据目录/软链接（交接时由接手人自行放置或通过参数指定）
+data/
+rri/
+llamac/
+
 # 大数据文件（按需取消注释）
-# data/
 # *.pkl
 # *.hdf
 # *.h5
 
 # 模型权重
+checkpoints/
 *.pth
 *.pt
 *.npy
@@ -18,6 +23,8 @@ __pycache__/
 
 # 日志和可视化
 runs/
+rknn/calib/
+rknn/calib.txt
 *.log
 
 # 系统文件
