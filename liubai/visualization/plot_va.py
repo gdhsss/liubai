@@ -7,7 +7,8 @@ import matplotlib.colors as mcolors
 import matplotlib
 matplotlib.use('Agg')
 
-DATA_FOLDER = os.path.join(os.path.dirname(__file__), 'data')
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+DATA_FOLDER = os.path.join(PROJECT_ROOT, 'data')
 
 STATE_TO_GROUP = {
     'Baseline':       'Baseline',
@@ -114,7 +115,7 @@ def plot_heatmaps(df):
                  fontweight='bold', y=1.02)
     fig.tight_layout()
 
-    save_path = os.path.join(os.path.dirname(__file__), 'results', 'va_heatmap.png')
+    save_path = os.path.join(PROJECT_ROOT, 'results', 'va_heatmap.png')
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=200, bbox_inches='tight')
     print(f'热力图已保存至 {save_path}')
@@ -198,16 +199,20 @@ def plot_heatmaps_relative(df):
                  fontsize=16, fontweight='bold', y=1.02)
     fig.tight_layout()
 
-    save_path = os.path.join(os.path.dirname(__file__), 'results', 'va_heatmap_relative.png')
+    save_path = os.path.join(PROJECT_ROOT, 'results', 'va_heatmap_relative.png')
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=200, bbox_inches='tight')
     print(f'相对热力图已保存至 {save_path}')
     plt.close(fig)
 
 
-if __name__ == '__main__':
+def main():
     df = collect_va_points()
     print(f'共收集到 {len(df)} 个数据点 (期望 26×5=130)')
     print(df.groupby('group')[['valence', 'arousal']].describe().round(2))
     plot_heatmaps(df)
     plot_heatmaps_relative(df)
+
+
+if __name__ == '__main__':
+    main()

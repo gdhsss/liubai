@@ -6,8 +6,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from models import CNNLSTM
-from rr_dataloader import RRIntervalGroupDataset
+from liubai.datasets.rr_interval import RRIntervalGroupDataset
+from liubai.models.cnn_lstm import CNNLSTM
 
 
 HRV_PAD = np.zeros(2, dtype=np.float32)

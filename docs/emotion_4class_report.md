@@ -187,22 +187,22 @@ accuracy_max_rri_v2 + 按 test_acc 保存最佳模型 + 不使用 class weight +
 ### 最高 accuracy 方案
 
 ```bash
-python convert_rri_to_npy.py --label-mode emotion_4class --label-scheme accuracy_max_rri_v2 --output all_subjects_data.npy
-conda run -n torch python train.py
+python -m liubai.pipelines.convert_rri_to_npy --label-mode emotion_4class --label-scheme accuracy_max_rri_v2 --output all_subjects_data.npy
+conda run -n torch python -m liubai.pipelines.train_unet_loso
 ```
 
 ### 较平衡语义方案
 
 ```bash
-python convert_rri_to_npy.py --label-mode emotion_4class --label-scheme data_driven_rri_v1 --output all_subjects_data.npy
-conda run -n torch python train.py
+python -m liubai.pipelines.convert_rri_to_npy --label-mode emotion_4class --label-scheme data_driven_rri_v1 --output all_subjects_data.npy
+conda run -n torch python -m liubai.pipelines.train_unet_loso
 ```
 
 ### 原始 VA 四象限方案
 
 ```bash
-python convert_rri_to_npy.py --label-mode emotion_4class --label-scheme va --output all_subjects_data.npy
-conda run -n torch python train.py
+python -m liubai.pipelines.convert_rri_to_npy --label-mode emotion_4class --label-scheme va --output all_subjects_data.npy
+conda run -n torch python -m liubai.pipelines.train_unet_loso
 ```
 
 ## 8. 最终建议

@@ -6,7 +6,7 @@ from typing import Dict, Any
 import numpy as np
 import torch
 
-from rr_dataloader import RRIntervalGroupDataset
+from liubai.datasets.rr_interval import RRIntervalGroupDataset
 
 
 HRV_PAD = np.zeros(2, dtype=np.float32)

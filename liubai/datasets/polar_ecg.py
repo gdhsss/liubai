@@ -4,9 +4,11 @@ import numpy as np
 import pandas as pd
 from scipy.spatial.distance import mahalanobis
 from scipy.stats import chi2
+from pathlib import Path
 
 
-DATA_FOLDER = os.path.join(os.path.dirname(__file__), 'data')
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_FOLDER = str(PROJECT_ROOT / 'data')
 
 STATE_TO_GROUP = {
     'Video_Rest': 'Video', 'Video_Breathe': 'Video',
@@ -26,6 +28,8 @@ def _find_outlier_states(data_folder: str, alpha: float = 0.05) -> set[tuple[int
     """
     pattern = os.path.join(data_folder, 'Subject_*_Processed')
     folders = sorted(glob.glob(pattern))
+    if not folders:
+        raise FileNotFoundError(f'No Subject_*_Processed folders found in {data_folder}')
 
     rows = []
     for folder in folders:
@@ -95,6 +99,8 @@ def load_all_subjects(data_folder: str = DATA_FOLDER):
 
     pattern = os.path.join(data_folder, 'Subject_*_Processed')
     sub_folders = sorted(glob.glob(pattern))
+    if not sub_folders:
+        raise FileNotFoundError(f'No Subject_*_Processed folders found in {data_folder}')
 
     data = {}
     for folder in sub_folders:
@@ -128,7 +134,7 @@ def load_all_subjects(data_folder: str = DATA_FOLDER):
     df_all = pd.concat(data.values(), ignore_index=True)
     arr = df_all[['subject_id', 'ecg', 'label']].to_numpy(dtype=np.float32)
 
-    save_path = os.path.join(os.path.dirname(__file__), 'all_subjects_data.npy')
+    save_path = str(PROJECT_ROOT / 'all_subjects_data.npy')
     np.save(save_path, arr)
     print(f'\n已保存至 {save_path}，shape: {arr.shape}')
 
@@ -139,6 +145,4 @@ def load_all_subjects(data_folder: str = DATA_FOLDER):
 
 if __name__ == '__main__':
     load_all_subjects()
-
-
 

@@ -4,11 +4,11 @@
 
 ## 当前状态
 
-- 主入口：`python train.py`
+- 主入口：`python -m liubai.pipelines.train_unet_loso`
 - 当前训练数据：`all_subjects_data.npy`（本地生成文件，已被 `.gitignore` 忽略）
 - 当前元数据：`all_subjects_data.json`
-- 标签方案：`accuracy_max_rri_v2`
-- 最新整理报告：`情绪四分类优化报告.md`
+- 标签方案：`data_driven_rri_v1`
+- 最新整理报告：`docs/emotion_4class_report.md`
 - 部署产物：`rknn/model_cnnlstm_full.onnx`、`rknn/model_cnnlstm_full_int8.rknn`
 
 `data/`、`rri/`、`llamac/` 是本地原始数据目录，不再提交机器相关的绝对路径软链接。接手人需要把数据放到这些目录，或在运行脚本时通过参数指定路径。
@@ -33,26 +33,37 @@ RKNN 转换需要另外安装 `rknn-toolkit2`，通常建议单独建环境。
 
 ```text
 .
-├── convert_rri_to_npy.py          # RRI CSV -> all_subjects_data.npy/json
-├── rr_dataloader.py               # RRI/ECG 数据切窗、归一化、PyTorch Dataset
-├── train.py                       # 当前主训练脚本：UNet LOSO 四分类
-├── train_utils.py                 # 训练、验证、早停、结果汇总工具
-├── unet.py                        # 1D UNet 分类模型
-├── models.py                      # CNNLSTM 模型，用于旧全量训练/部署链路
-├── train_full.py                  # CNNLSTM 全量训练 checkpoint
-├── export_onnx.py                 # CNNLSTM checkpoint -> ONNX
-├── build_rknn.py                  # ONNX -> RKNN
-├── prepare_calib.py               # RKNN INT8 校准样本生成
-├── convert_llamac_ppg_to_npy.py   # LLaMAC/KITECH PPG 数据转换实验脚本
-├── data.py                        # 早期 Polar ECG 二分类数据转换脚本
-├── plot_va.py                     # Valence/Arousal 分布可视化
-├── datareadme.md                  # 原始生理/行为数据格式说明
-└── results/                       # 保留的关键实验说明，运行生成的 txt 不提交
+├── liubai/
+│   ├── pipelines/                 # 数据转换、训练、迁移实验主流程
+│   ├── datasets/                  # RRI/ECG Dataset 与旧数据转换
+│   ├── preprocessing/             # ECG 滤波、R 波检测、RR 缺失心搏处理
+│   ├── models/                    # UNet、CNNLSTM
+│   ├── training/                  # 训练、验证、早停、混淆矩阵与汇总
+│   ├── deployment/                # ONNX/RKNN 导出、INT8 校准
+│   └── visualization/             # Valence/Arousal 可视化
+├── docs/                          # 数据格式、实验报告、项目结构说明
+├── results/                       # 保留的关键实验说明，运行生成的 txt 不提交
+└── rknn/                          # ONNX/RKNN 部署产物
+```
+
+更完整的结构与数据流说明见 `docs/project_structure.md`。
+
+## 数据流
+
+```text
+rri/*_RRI.csv
+  -> liubai.pipelines.convert_rri_to_npy
+  -> all_subjects_data.npy + all_subjects_data.json
+  -> liubai.datasets.rr_interval.RRIntervalGroupDataset
+  -> liubai.preprocessing 清洗、插值、窗口切片、归一化
+  -> liubai.models.UNetClassifier1D
+  -> liubai.pipelines.train_unet_loso
+  -> results/LOSO_unet_*.txt + runs/LOSO_unet_*
 ```
 
 ## 数据格式
 
-当前 `train.py` 默认读取 `all_subjects_data.npy`，数组列含义为：
+当前训练入口默认读取 `all_subjects_data.npy`，数组列含义为：
 
 ```text
 subject_id, rri_ms, label, segment_id
@@ -60,26 +71,26 @@ subject_id, rri_ms, label, segment_id
 
 对应的 `all_subjects_data.json` 会记录来源目录、标签模式、标签映射、类别计数和每个源 CSV 的统计信息。训练脚本会自动读取同名 `.json` 元数据。
 
-当前四分类标签来自 `convert_rri_to_npy.py`：
+当前四分类标签来自 `liubai.pipelines.convert_rri_to_npy`：
 
 ```text
-0: 常见情绪（愉悦/放松/平静/低落/悲伤/恐惧/紧张）
-1: 愤怒
-2: 疲惫
-3: 兴奋
+0: 综合（愉悦/兴奋/放松/平静/低落）
+1: 悲伤
+2: 恐惧愤怒
+3: 疲惫紧张
 ```
 
-注意：这是以整体 test accuracy 为目标的强不均衡方案。若交接后的研究目标更强调语义解释和类别均衡，可改用 `data_driven_rri_v1` 或 `va`，详见 `情绪四分类优化报告.md`。
+注意：这是当前 RRI 窗口混淆搜索后的可分性优先方案。若只想复现实验中整体 accuracy-max 的强不均衡设置，可改用 `accuracy_max_rri_v2`；若强调传统 valence-arousal 语义，可改用 `va`。详见 `docs/emotion_4class_report.md`。
 
 ## 常用流程
 
 ### 1. 从 RRI CSV 重新生成数据
 
 ```bash
-python convert_rri_to_npy.py \
+python -m liubai.pipelines.convert_rri_to_npy \
   --rri-dir rri \
   --label-mode emotion_4class \
-  --label-scheme accuracy_max_rri_v2 \
+  --label-scheme data_driven_rri_v1 \
   --output all_subjects_data.npy
 ```
 
@@ -88,13 +99,13 @@ python convert_rri_to_npy.py \
 ### 2. 训练 UNet LOSO 四分类
 
 ```bash
-python train.py
+python -m liubai.pipelines.train_unet_loso
 ```
 
 常用可调参数：
 
 ```bash
-python train.py \
+python -m liubai.pipelines.train_unet_loso \
   --num-classes 4 \
   --group-size 60 \
   --window-seconds 60 \
@@ -102,8 +113,16 @@ python train.py \
   --epochs 300 \
   --base-channels 4 \
   --hidden-dim 8 \
-  --dropout 0.5
+  --dropout 0.5 \
+  --early-stop-metric balanced_acc \
+  --class-weight-power 0.25
 ```
+
+默认训练启用 `class_weight_power=0.25` 的轻量加权交叉熵，不再默认
+启用 class-balanced sampler，避免采样和 loss 双重补偿后模型偏向少数类。
+若需要实验重采样，可额外传 `--balanced-sampler`。若只想复现实验中
+不加权的 accuracy-max 设置，可传
+`--class-weight-power 0 --early-stop-metric acc`。
 
 输出：
 
@@ -123,10 +142,10 @@ tensorboard --logdir=runs
 这条链路用于已有部署产物维护，不是当前四分类主线：
 
 ```bash
-python train_full.py
-python export_onnx.py --checkpoint checkpoints/CNNLSTM_FULL_latest.pt --onnx-output rknn/model_cnnlstm_full.onnx
-python prepare_calib.py --checkpoint checkpoints/CNNLSTM_FULL_latest.pt
-python build_rknn.py --onnx rknn/model_cnnlstm_full.onnx --dataset rknn/calib.txt --output rknn/model_cnnlstm_full_int8.rknn
+python -m liubai.pipelines.train_full_cnnlstm
+python -m liubai.deployment.export_onnx --checkpoint checkpoints/CNNLSTM_FULL_latest.pt --onnx-output rknn/model_cnnlstm_full.onnx
+python -m liubai.deployment.prepare_calib --checkpoint checkpoints/CNNLSTM_FULL_latest.pt
+python -m liubai.deployment.build_rknn --onnx rknn/model_cnnlstm_full.onnx --dataset rknn/calib.txt --output rknn/model_cnnlstm_full_int8.rknn
 ```
 
 当前 Dataset 不再输出 `sdnn/rmssd` 字段，ONNX/RKNN 辅助脚本会在 62 维部署输入末尾补 2 个 0 作为兼容占位。
@@ -142,8 +161,8 @@ python build_rknn.py --onnx rknn/model_cnnlstm_full.onnx --dataset rknn/calib.tx
 ## 快速检查
 
 ```bash
-python -m compileall -q train.py train_utils.py rr_dataloader.py unet.py convert_rri_to_npy.py
-python train.py --epochs 1
+python -m compileall -q liubai
+python -m liubai.pipelines.train_unet_loso --epochs 1
 ```
 
 第二条会真正跑一轮 LOSO 训练，耗时取决于机器和数据规模。交接前若只检查语法，可执行第一条。

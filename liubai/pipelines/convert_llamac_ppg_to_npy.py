@@ -349,7 +349,7 @@ def main():
         "output": str(output),
         "format": ["subject_id", "rri_ms", "label", "segment_id"],
         "train_py_compatible": True,
-        "train_command": f"python train.py --npy-path {output}",
+        "train_command": f"python -m liubai.pipelines.train_unet_loso --npy-path {output}",
         "source_signal": "band.csv PPG",
         "label_task": "binary anger vs other",
         "label_map": {
@@ -374,8 +374,8 @@ def main():
     print(f"元数据: {metadata_path}")
     print(f"被试数: {len(metadata['subjects'])}")
     print(f"标签计数: {metadata['label_counts']}")
-    print(f"可直接训练: python train.py --npy-path {output}")
-    print("若想继续使用无参数的 python train.py，请转换时指定 --output all_subjects_data.npy")
+    print(f"可直接训练: python -m liubai.pipelines.train_unet_loso --npy-path {output}")
+    print("若想使用无参数训练命令，请转换时指定 --output all_subjects_data.npy")
 
 
 if __name__ == "__main__":

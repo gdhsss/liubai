@@ -3,7 +3,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 from scipy.signal import find_peaks
-from ecg_filter import preprocess_ecg, interpolate_missing_beats
+from liubai.preprocessing.ecg_filter import preprocess_ecg, interpolate_missing_beats
 
 
 class RRIntervalGroupDataset(Dataset):
